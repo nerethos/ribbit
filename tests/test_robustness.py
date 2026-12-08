@@ -147,7 +147,7 @@ for raw, expect in (("[]", "not a JSON object"), ('"text"', "not a JSON object")
     check("install_hook %s: message" % raw, expect in m, m)
     check("install_hook %s: file untouched" % raw, sj.read_text() == raw)
 
-for sl in ('"echo hi"', "[1, 2]", "5", '{"type": "command"}', "[]", '""', "0", "false", "{}"):
+for sl in ('"echo hi"', "[1, 2]", "5", '{"type": "command"}', "[]", '""', "0", "false", "{}", "null"):
     sj.write_text('{"statusLine": %s}' % sl)
     before = sj.read_text()
     try:
@@ -179,8 +179,11 @@ check("load: reports the 3 skipped", "skipped 3" in note, note)
 if bak.exists():
     bak.unlink()
 cfg.write_text(json.dumps(mixed))
-part = cfg.with_name(bak.name + ".tmp")
-orig_copy = h.shutil.copy
+orig_copy = h.shutil.copyfile
+
+
+def temp_files():
+    return sorted(x.name for x in cfg.parent.glob(".profiles.bak.*.tmp"))
 
 
 def failing_copy(src, dst, *a, **k):
@@ -188,18 +191,44 @@ def failing_copy(src, dst, *a, **k):
     raise OSError("disk full")
 
 
-h.shutil.copy = failing_copy
+h.shutil.copyfile = failing_copy
 try:
     profs, note = h.load_profiles()
 finally:
-    h.shutil.copy = orig_copy
+    h.shutil.copyfile = orig_copy
 check("backup failure: valid entries still load", [q["name"] for q in profs] == ["good", "second"], profs)
 check("backup failure: the note says so", "could not back up" in note and "disk full" in note, note)
 check("backup failure: no partial .bak published", not bak.exists())
-check("backup failure: temp file cleaned up", not part.exists())
+check("backup failure: temp file cleaned up", temp_files() == [], temp_files())
 profs, note = h.load_profiles()
 check("backup is retried once the problem is gone", bak.exists() and json.loads(bak.read_text()) == mixed)
 check("retry reports the backup location", "original kept at" in note, note)
+check("backup success: temp file cleaned up", temp_files() == [], temp_files())
+
+# another instance publishes its backup while this one is still copying: neither is replaced
+bak.unlink()
+
+
+def racing_copy(src, dst, *a, **k):
+    orig_copy(src, dst, *a, **k)
+    bak.write_text("published by the other instance")
+
+
+h.shutil.copyfile = racing_copy
+try:
+    profs, note = h.load_profiles()
+finally:
+    h.shutil.copyfile = orig_copy
+check("concurrent load: existing .bak is not replaced", bak.read_text() == "published by the other instance",
+      bak.read_text()[:80])
+check("concurrent load: still reports a backup", "original kept at" in note, note)
+check("concurrent load: temp file cleaned up", temp_files() == [], temp_files())
+
+# `ribbit run` prints the load note too, like the TUI and `list`
+bak.unlink()
+cfg.write_text(json.dumps(mixed))
+r = subprocess.run([sys.executable, SCRIPT, "run", "nosuch"], capture_output=True, text=True, env=os.environ)
+check("cli run: mentions skipped on stderr", "skipped 6" in r.stderr, r.stderr)
 
 shutil.rmtree(root, ignore_errors=True)
 print("\nFAILED: %d" % fails)

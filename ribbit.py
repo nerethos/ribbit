@@ -132,21 +132,29 @@ def load_profiles():
         if not skipped:
             return good, ""
         bak = p.with_suffix(".json.bak")
-        part = p.with_name(bak.name + ".tmp")
         kept = "; original kept at %s" % bak
+        part = None
         try:
             if not bak.exists():
-                # Copy aside first and publish with a rename, so a failed copy never leaves a
-                # partial .bak that later loads would take for a good backup.
-                shutil.copy(p, part)
-                os.replace(part, bak)
+                # Copy to a private temp file first, then publish with a hard link, which never
+                # replaces an existing .bak. A failed copy, or another instance loading at the
+                # same moment, can then never leave a partial .bak behind.
+                fd, part = tempfile.mkstemp(dir=str(p.parent), prefix=".profiles.bak.", suffix=".tmp")
+                os.close(fd)
+                shutil.copyfile(p, part)
+                try:
+                    os.link(part, bak)
+                except FileExistsError:
+                    pass   # another instance published its backup first
         except Exception as e:
             kept = ("; WARNING: could not back up the original (%s), so the skipped entries "
                     "are lost on the next save" % e)
-            try:
-                part.unlink()
-            except Exception:
-                pass
+        finally:
+            if part:
+                try:
+                    os.unlink(part)
+                except Exception:
+                    pass
         return good, "skipped %d invalid or duplicate profile(s) in profiles.json%s" % (skipped, kept)
     except Exception as e:
         bak = p.with_suffix(".json.broken")
@@ -434,7 +442,7 @@ def install_hook(p):
     cur = data.get("statusLine")
     if cur == want:
         return "usage hook already installed"
-    if cur is not None:   # any existing value, including [] "" 0 false and {}
+    if "statusLine" in data:   # any existing value, including null [] "" 0 false and {}
         shown = cur.get("command", "?") if isinstance(cur, dict) else str(cur)
         return "settings.json already has a statusLine (%s); not overwriting" % str(shown)[:60]
     sp.parent.mkdir(parents=True, exist_ok=True)
@@ -962,7 +970,9 @@ def cli_run(argv):
     name, rest = argv[0], argv[1:]
     if rest[:1] == ["--"]:
         rest = rest[1:]
-    profiles, _ = load_profiles()
+    profiles, note = load_profiles()
+    if note:
+        print(note, file=sys.stderr)
     prof = next((p for p in profiles if p["name"] == name), None)
     if not prof:
         print("no profile named %s" % name, file=sys.stderr)
