@@ -127,6 +127,45 @@ def _write_fd(fd, text):
         f.write(text)
 
 
+def _backup_text(p, raw):
+    """Keep raw (the text that was read and validated) next to p and return where it is.
+
+    profiles.json.bak is used when it is free or already holds exactly this text. If it
+    holds something else (an older problem file), a timestamped profiles.json.bak-<time>
+    is written instead, so no earlier or later set of skipped entries is ever lost. The
+    text goes to a private temp file first and is published with a hard link, which never
+    replaces an existing file, so a failed write or a concurrent load cannot leave a
+    partial backup behind.
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    candidates = [p.with_suffix(".json.bak")] + [
+        p.with_name("%s.bak-%s%s" % (p.name, stamp, "" if i == 0 else "-%d" % i)) for i in range(20)]
+    part = None
+    try:
+        for cand in candidates:
+            if not cand.exists():
+                if part is None:
+                    fd, part = tempfile.mkstemp(dir=str(p.parent), prefix=".profiles.bak.", suffix=".tmp")
+                    _write_fd(fd, raw)
+                try:
+                    os.link(part, cand)
+                    return cand
+                except FileExistsError:
+                    pass   # another instance published one first: compare it below
+            try:
+                if cand.read_text() == raw:
+                    return cand
+            except OSError:
+                pass
+        raise OSError("no free backup name next to %s" % p)
+    finally:
+        if part:
+            try:
+                os.unlink(part)
+            except Exception:
+                pass
+
+
 class _UnsafeToSave(OSError):
     """Raised by load_profiles(strict=True) when saving would lose profiles."""
 
@@ -155,33 +194,14 @@ def load_profiles(strict=False):
         skipped = len(profs) - len(good)
         if not skipped:
             return good, ""
-        bak = p.with_suffix(".json.bak")
-        kept = "; original kept at %s" % bak
-        part = None
         try:
-            if not bak.exists():
-                # Write the text that was validated above (not the file, which another instance
-                # may have replaced since) to a private temp file, then publish it with a hard
-                # link, which never replaces an existing .bak. A failed write, or another
-                # instance loading at the same moment, can then never leave a partial .bak.
-                fd, part = tempfile.mkstemp(dir=str(p.parent), prefix=".profiles.bak.", suffix=".tmp")
-                _write_fd(fd, raw)
-                try:
-                    os.link(part, bak)
-                except FileExistsError:
-                    pass   # another instance published its backup first
+            kept = "; original kept at %s" % _backup_text(p, raw)
         except Exception as e:
             if strict:
                 raise _UnsafeToSave("profiles.json has %d invalid or duplicate profile(s) and they "
                                     "could not be backed up (%s); not saving over it" % (skipped, e))
             kept = ("; WARNING: could not back up the original (%s), so the skipped entries "
                     "are lost on the next save" % e)
-        finally:
-            if part:
-                try:
-                    os.unlink(part)
-                except Exception:
-                    pass
         return good, "skipped %d invalid or duplicate profile(s) in profiles.json%s" % (skipped, kept)
     except _UnsafeToSave:
         raise

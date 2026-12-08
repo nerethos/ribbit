@@ -173,6 +173,32 @@ cfg.write_text(good)
 if bakp.exists():
     bakp.unlink()
 
+# ---------------------------------------------------------------- a stale .bak is never trusted
+# (review on #13) an older .bak with different content must not stand in for the current file
+import glob
+def stamped():
+    return sorted(glob.glob(str(cfg) + ".bak-*"))
+for x in stamped():
+    os.unlink(x)
+bakp.write_text("an older problem file")
+cur = json.dumps({"profiles": [sub("base"), {"name": "dup-later"}]})
+cfg.write_text(cur)
+h.update_profiles(lambda ps: h.add_profile(ps, sub("new")))
+check("stale .bak is left alone", bakp.read_text() == "an older problem file")
+check("current file backed up under a new name", len(stamped()) == 1 and open(stamped()[0]).read() == cur,
+      stamped())
+if os.name != "nt" and stamped():
+    check("timestamped backup is private", (os.stat(stamped()[0]).st_mode & 0o777) == 0o600)
+# loading the same problem file again reuses the matching backup instead of adding more
+cfg.write_text(cur)
+_, note = h.load_profiles()
+h.load_profiles()
+check("an identical file reuses its backup", len(stamped()) == 1 and stamped()[0] in note, (stamped(), note))
+cfg.write_text(good)
+for x in stamped():
+    os.unlink(x)
+bakp.unlink()
+
 # ---------------------------------------------------------------- #5 two instances (real TUI)
 env = dict(os.environ, TERM="xterm-256color", LANG="C.UTF-8", LC_ALL="C.UTF-8")
 cfg.unlink()
