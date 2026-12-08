@@ -121,12 +121,20 @@ def valid_profile(p):
             and isinstance(p.get("type"), str) and p["type"] in TYPES)
 
 
+def _write_fd(fd, text):
+    """Write text to an open descriptor and close it."""
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
 def load_profiles():
     p = config_path()
     if not p.exists():
         return default_profiles(), ""
+    raw = None
     try:
-        data = json.loads(p.read_text())
+        raw = p.read_text()
+        data = json.loads(raw)
         profs = data.get("profiles", [])
         if not isinstance(profs, list):
             raise ValueError("profiles is not a list")
@@ -143,12 +151,12 @@ def load_profiles():
         part = None
         try:
             if not bak.exists():
-                # Copy to a private temp file first, then publish with a hard link, which never
-                # replaces an existing .bak. A failed copy, or another instance loading at the
-                # same moment, can then never leave a partial .bak behind.
+                # Write the text that was validated above (not the file, which another instance
+                # may have replaced since) to a private temp file, then publish it with a hard
+                # link, which never replaces an existing .bak. A failed write, or another
+                # instance loading at the same moment, can then never leave a partial .bak.
                 fd, part = tempfile.mkstemp(dir=str(p.parent), prefix=".profiles.bak.", suffix=".tmp")
-                os.close(fd)
-                shutil.copyfile(p, part)
+                _write_fd(fd, raw)
                 try:
                     os.link(part, bak)
                 except FileExistsError:
@@ -166,7 +174,10 @@ def load_profiles():
     except Exception as e:
         bak = p.with_suffix(".json.broken")
         try:
-            shutil.copy(p, bak)
+            if raw is None:
+                shutil.copy(p, bak)
+            else:
+                bak.write_text(raw)
         except Exception:
             pass
         return default_profiles(), "could not parse profiles.json (%s); copy kept at %s" % (e, bak)

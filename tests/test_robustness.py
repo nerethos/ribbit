@@ -179,23 +179,24 @@ check("load: reports the 3 skipped", "skipped 3" in note, note)
 if bak.exists():
     bak.unlink()
 cfg.write_text(json.dumps(mixed))
-orig_copy = h.shutil.copyfile
+orig_write = h._write_fd
 
 
 def temp_files():
     return sorted(x.name for x in cfg.parent.glob(".profiles.bak.*.tmp"))
 
 
-def failing_copy(src, dst, *a, **k):
-    open(str(dst), "w").write("partial")
+def failing_write(fd, text):
+    with os.fdopen(fd, "w") as f:
+        f.write("partial")
     raise OSError("disk full")
 
 
-h.shutil.copyfile = failing_copy
+h._write_fd = failing_write
 try:
     profs, note = h.load_profiles()
 finally:
-    h.shutil.copyfile = orig_copy
+    h._write_fd = orig_write
 check("backup failure: valid entries still load", [q["name"] for q in profs] == ["good", "second"], profs)
 check("backup failure: the note says so", "could not back up" in note and "disk full" in note, note)
 check("backup failure: no partial .bak published", not bak.exists())
@@ -205,24 +206,43 @@ check("backup is retried once the problem is gone", bak.exists() and json.loads(
 check("retry reports the backup location", "original kept at" in note, note)
 check("backup success: temp file cleaned up", temp_files() == [], temp_files())
 
-# another instance publishes its backup while this one is still copying: neither is replaced
+# another instance publishes its backup while this one is still writing: neither is replaced
 bak.unlink()
 
 
-def racing_copy(src, dst, *a, **k):
-    orig_copy(src, dst, *a, **k)
+def racing_write(fd, text):
+    orig_write(fd, text)
     bak.write_text("published by the other instance")
 
 
-h.shutil.copyfile = racing_copy
+h._write_fd = racing_write
 try:
     profs, note = h.load_profiles()
 finally:
-    h.shutil.copyfile = orig_copy
+    h._write_fd = orig_write
 check("concurrent load: existing .bak is not replaced", bak.read_text() == "published by the other instance",
       bak.read_text()[:80])
 check("concurrent load: still reports a backup", "original kept at" in note, note)
 check("concurrent load: temp file cleaned up", temp_files() == [], temp_files())
+
+# another instance saves profiles.json between this load's read and its backup:
+# the backup must hold the text that was validated, with the skipped entries
+bak.unlink()
+
+
+def save_then_write(fd, text):
+    h.save_profiles([good])
+    orig_write(fd, text)
+
+
+h._write_fd = save_then_write
+try:
+    profs, note = h.load_profiles()
+finally:
+    h._write_fd = orig_write
+check("backup holds the validated original, not a newer save",
+      bak.exists() and json.loads(bak.read_text()) == mixed, bak.read_text()[:120] if bak.exists() else "no .bak")
+cfg.write_text(json.dumps(mixed))
 
 # `ribbit run` prints the load note too, like the TUI and `list`
 bak.unlink()
