@@ -144,7 +144,7 @@ def _backup_text(p, raw):
         try:
             if old.read_text() == raw:
                 return old
-        except OSError:
+        except (OSError, ValueError):   # unreadable or undecodable: not a match
             pass
     stamp = time.strftime("%Y%m%d-%H%M%S")
     candidates = [bak] + [
@@ -164,7 +164,7 @@ def _backup_text(p, raw):
             try:
                 if cand.read_text() == raw:
                     return cand
-            except OSError:
+            except (OSError, ValueError):   # unreadable or undecodable: not a match
                 pass
         raise OSError("no free backup name next to %s" % p)
     finally:

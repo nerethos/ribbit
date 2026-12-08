@@ -200,6 +200,24 @@ for x in stamped():
     os.unlink(x)
 bakp.unlink()
 
+# an existing backup that is not valid UTF-8 counts as non-matching (review on #13)
+bakp.write_bytes(b"\xff\xfe not utf-8 \x80")
+cur = json.dumps({"profiles": [sub("base"), {}]})
+cfg.write_text(cur)
+try:
+    h.update_profiles(lambda ps: h.add_profile(ps, sub("new")))
+    err = None
+except Exception as e:
+    err = repr(e)
+check("an undecodable .bak does not block a save", err is None, err)
+check("undecodable .bak is left alone", bakp.read_bytes() == b"\xff\xfe not utf-8 \x80")
+check("current file backed up under a new name despite it",
+      any(open(x).read() == cur for x in stamped()), stamped())
+cfg.write_text(good)
+for x in stamped():
+    os.unlink(x)
+bakp.unlink()
+
 # ---------------------------------------------------------------- #5 two instances (real TUI)
 env = dict(os.environ, TERM="xterm-256color", LANG="C.UTF-8", LC_ALL="C.UTF-8")
 cfg.unlink()
