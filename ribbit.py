@@ -108,7 +108,9 @@ def default_profiles():
     ]
 
 
-def load_profiles():
+def load_profiles(strict=False):
+    """Return (profiles, note). With strict=True an unreadable or invalid file raises
+    OSError instead of falling back to the defaults, so a save never replaces it."""
     p = config_path()
     if not p.exists():
         return default_profiles(), ""
@@ -119,6 +121,8 @@ def load_profiles():
             raise ValueError("profiles is not a list")
         return profs, ""
     except Exception as e:
+        if strict:
+            raise OSError("profiles.json could not be read (%s); not saving over it" % e)
         bak = p.with_suffix(".json.broken")
         try:
             shutil.copy(p, bak)
@@ -150,8 +154,9 @@ def update_profiles(change):
 
     Applying each edit to what is on disk, rather than to this process's older copy, keeps
     changes made by another running instance. change() may raise ValueError to abort.
+    If profiles.json has become unreadable or invalid, OSError is raised and nothing is saved.
     """
-    profiles, _ = load_profiles()
+    profiles, _ = load_profiles(strict=True)
     change(profiles)
     save_profiles(profiles)
     return profiles

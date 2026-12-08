@@ -106,6 +106,25 @@ check("a failed change writes nothing", names() == ["base", "from2", "from1"], n
 h.update_profiles(lambda ps: h.remove_profile(ps, "from2"))
 check("remove only touches its own profile", names() == ["base", "from1"], names())
 
+# ---------------------------------------------------------------- unreadable file is never overwritten
+good = cfg.read_text()
+for bad in ("{not json", '{"profiles": {"a": 1}}'):
+    cfg.write_text(bad)
+    try:
+        h.update_profiles(lambda ps: h.add_profile(ps, sub("new")))
+        ok = False
+    except OSError as e:
+        ok = "not saving" in str(e)
+    check("update_profiles refuses to save over an invalid file %r" % bad, ok)
+    check("the invalid file is left as it was %r" % bad, cfg.read_text() == bad, cfg.read_text())
+try:
+    h.update_profiles(lambda ps: h.remove_profile(ps, "base"))
+    ok = False
+except OSError:
+    ok = True
+check("a delete also refuses to save over an invalid file", ok)
+cfg.write_text(good)
+
 # ---------------------------------------------------------------- #5 two instances (real TUI)
 env = dict(os.environ, TERM="xterm-256color", LANG="C.UTF-8", LC_ALL="C.UTF-8")
 cfg.unlink()
