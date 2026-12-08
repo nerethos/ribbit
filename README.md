@@ -129,7 +129,7 @@ payload next to its usage snapshot. Useful if a bar or reset time looks wrong.
 ## Tests
 
 ```bash
-for t in tests/test_*.py; do python3 "$t" || break; done
+(for t in tests/test_*.py; do python3 "$t" || exit 1; done)
 ```
 
 `tests/test_tui.py` drives the curses UI through a pseudo-terminal, so it needs Unix.

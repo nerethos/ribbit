@@ -36,10 +36,20 @@ def _read(wait):
     return chunk
 
 
-def drain(quiet=0.4, maxwait=8.0):
-    """Read until the terminal has been silent for `quiet` seconds (or maxwait passes)."""
+def drain(quiet=0.4, maxwait=8.0, first=0.0):
+    """Read until the terminal has been silent for `quiet` seconds (or maxwait passes).
+
+    With first > 0, wait up to that long for the first byte before the quiet timer starts,
+    so a slow repaint is not mistaken for silence.
+    """
     data = b""
-    start = last = time.time()
+    start = time.time()
+    if first:
+        chunk = b""
+        while not chunk and time.time() - start < min(first, maxwait):
+            chunk = _read(0.05)
+        data += chunk
+    last = time.time()
     while time.time() - start < maxwait:
         chunk = _read(0.05)
         if chunk:
@@ -55,9 +65,9 @@ def text(b):
 
 
 def send(s, quiet=0.4):
-    """Send keys, then wait for the screen to settle."""
+    """Send keys, wait for the UI to respond (every key used here repaints), then settle."""
     os.write(fd, s.encode() if isinstance(s, str) else s)
-    return drain(quiet)
+    return drain(quiet, first=5.0)
 
 
 def send_expect(s, needle, timeout=8.0):
@@ -85,10 +95,9 @@ def wait_until(pred, timeout=8.0):
 
 
 def read_json(path):
-    try:
-        return json.load(open(path))
-    except Exception:
-        return {"profiles": []}
+    # Errors propagate: wait_until retries them, and a final read that fails fails the test.
+    with open(path) as f:
+        return json.load(f)
 
 
 fails = 0
