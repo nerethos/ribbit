@@ -21,6 +21,7 @@ API keys are never stored. A key field holds a reference that is resolved at lau
 Stdlib only, Python 3.8+. Windows needs: pip install windows-curses
 """
 import getpass
+import glob
 import json
 import locale
 import os
@@ -127,7 +128,63 @@ def _write_fd(fd, text):
         f.write(text)
 
 
-def load_profiles():
+def _backup_text(p, raw):
+    """Keep raw (the text that was read and validated) next to p and return where it is.
+
+    profiles.json.bak is used when it is free or already holds exactly this text. If it
+    holds something else (an older problem file), a timestamped profiles.json.bak-<time>
+    is written instead, so no earlier or later set of skipped entries is ever lost. The
+    text goes to a private temp file first and is published with a hard link, which never
+    replaces an existing file, so a failed write or a concurrent load cannot leave a
+    partial backup behind.
+    """
+    bak = p.with_suffix(".json.bak")
+    # Reuse any existing backup that already holds this exact text, whenever it was made.
+    for old in [bak] + sorted(p.parent.glob(glob.escape(p.name) + ".bak-*")):
+        try:
+            if old.read_text() == raw:
+                return old
+        except (OSError, ValueError):   # unreadable or undecodable: not a match
+            pass
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    candidates = [bak] + [
+        p.with_name("%s.bak-%s%s" % (p.name, stamp, "" if i == 0 else "-%d" % i)) for i in range(20)]
+    part = None
+    try:
+        for cand in candidates:
+            if not cand.exists():
+                if part is None:
+                    fd, part = tempfile.mkstemp(dir=str(p.parent), prefix=".profiles.bak.", suffix=".tmp")
+                    _write_fd(fd, raw)
+                try:
+                    os.link(part, cand)
+                    return cand
+                except FileExistsError:
+                    pass   # another instance published one first: compare it below
+            try:
+                if cand.read_text() == raw:
+                    return cand
+            except (OSError, ValueError):   # unreadable or undecodable: not a match
+                pass
+        raise OSError("no free backup name next to %s" % p)
+    finally:
+        if part:
+            try:
+                os.unlink(part)
+            except Exception:
+                pass
+
+
+class _UnsafeToSave(OSError):
+    """Raised by load_profiles(strict=True) when saving would lose profiles."""
+
+
+def load_profiles(strict=False):
+    """Return (profiles, note).
+
+    With strict=True (used before a save) an unreadable or invalid file, or skipped entries
+    that could not be backed up, raise OSError instead, so a save never loses profiles.
+    """
     p = config_path()
     if not p.exists():
         return default_profiles(), ""
@@ -146,32 +203,20 @@ def load_profiles():
         skipped = len(profs) - len(good)
         if not skipped:
             return good, ""
-        bak = p.with_suffix(".json.bak")
-        kept = "; original kept at %s" % bak
-        part = None
         try:
-            if not bak.exists():
-                # Write the text that was validated above (not the file, which another instance
-                # may have replaced since) to a private temp file, then publish it with a hard
-                # link, which never replaces an existing .bak. A failed write, or another
-                # instance loading at the same moment, can then never leave a partial .bak.
-                fd, part = tempfile.mkstemp(dir=str(p.parent), prefix=".profiles.bak.", suffix=".tmp")
-                _write_fd(fd, raw)
-                try:
-                    os.link(part, bak)
-                except FileExistsError:
-                    pass   # another instance published its backup first
+            kept = "; original kept at %s" % _backup_text(p, raw)
         except Exception as e:
+            if strict:
+                raise _UnsafeToSave("profiles.json has %d invalid or duplicate profile(s) and they "
+                                    "could not be backed up (%s); not saving over it" % (skipped, e))
             kept = ("; WARNING: could not back up the original (%s), so the skipped entries "
                     "are lost on the next save" % e)
-        finally:
-            if part:
-                try:
-                    os.unlink(part)
-                except Exception:
-                    pass
         return good, "skipped %d invalid or duplicate profile(s) in profiles.json%s" % (skipped, kept)
+    except _UnsafeToSave:
+        raise
     except Exception as e:
+        if strict:
+            raise OSError("profiles.json could not be read (%s); not saving over it" % e)
         bak = p.with_suffix(".json.broken")
         try:
             if raw is None:
@@ -181,6 +226,37 @@ def load_profiles():
         except Exception:
             pass
         return default_profiles(), "could not parse profiles.json (%s); copy kept at %s" % (e, bak)
+
+
+def add_profile(profiles, new):
+    if any(q["name"] == new["name"] for q in profiles):
+        raise ValueError("a profile named '%s' already exists (added elsewhere?)" % new["name"])
+    profiles.append(new)
+
+
+def replace_profile(profiles, new):
+    for i, q in enumerate(profiles):
+        if q["name"] == new["name"]:
+            profiles[i] = new
+            return
+    raise ValueError("profile '%s' no longer exists; it was removed elsewhere" % new["name"])
+
+
+def remove_profile(profiles, name):
+    profiles[:] = [q for q in profiles if q["name"] != name]
+
+
+def update_profiles(change):
+    """Re-read profiles.json, apply change(list) to the fresh copy and save it.
+
+    Applying each edit to what is on disk, rather than to this process's older copy, keeps
+    changes made by another running instance. change() may raise ValueError to abort.
+    If profiles.json has become unreadable or invalid, OSError is raised and nothing is saved.
+    """
+    profiles, _ = load_profiles(strict=True)
+    change(profiles)
+    save_profiles(profiles)
+    return profiles
 
 
 def save_profiles(profiles):
@@ -965,7 +1041,7 @@ def values_from_profile(p):
                                     "resource", "command", "args")}
     for k, val in (p.get("models") or {}).items():
         v["m_" + k] = val
-    v["extra_env"] = " ".join("%s=%s" % kv for kv in (p.get("extra_env") or {}).items())
+    v["extra_env"] = " ".join(shlex.quote("%s=%s" % kv) for kv in (p.get("extra_env") or {}).items())
     return v
 
 
@@ -1083,8 +1159,8 @@ def tui(stdscr):
                 names = {p["name"] for p in st["profiles"]}
                 if run_form(stdscr, "add %s profile" % TAGS[t], fields_for(t, names, False), vals):
                     try:
-                        st["profiles"].append(profile_from_values(t, vals))
-                        save_profiles(st["profiles"])
+                        newp = profile_from_values(t, vals)
+                        st["profiles"] = update_profiles(lambda ps: add_profile(ps, newp))
                         st["sel"] = len(st["profiles"]) - 1
                         say(st, "saved " + vals["name"], "green")
                     except (ValueError, OSError) as e:
@@ -1094,18 +1170,19 @@ def tui(stdscr):
             vals = values_from_profile(p)
             if run_form(stdscr, "edit " + p["name"], fields_for(p["type"], set(), True), vals):
                 try:
-                    st["profiles"][st["sel"]] = profile_from_values(p["type"], vals)
-                    save_profiles(st["profiles"])
+                    newp = profile_from_values(p["type"], vals)
+                    st["profiles"] = update_profiles(lambda ps: replace_profile(ps, newp))
+                    pos = [q["name"] for q in st["profiles"]].index(newp["name"])
+                    st["sel"] = pos
                     say(st, "saved " + p["name"], "green")
                 except (ValueError, OSError) as e:
                     say(st, "not saved: %s" % e, "red")
         elif ch == "d" and n:
             p = st["profiles"][st["sel"]]
             if confirm(stdscr, "Delete profile '%s'? (its config dir is left alone)" % p["name"]):
-                st["profiles"].pop(st["sel"])
-                st["sel"] = max(0, min(st["sel"], len(st["profiles"]) - 1))
                 try:
-                    save_profiles(st["profiles"])
+                    st["profiles"] = update_profiles(lambda ps: remove_profile(ps, p["name"]))
+                    st["sel"] = max(0, min(st["sel"], len(st["profiles"]) - 1))
                     say(st, "deleted " + p["name"], "green")
                 except OSError as e:
                     say(st, "not saved: %s" % e, "red")
