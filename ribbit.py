@@ -177,7 +177,7 @@ def load_profiles():
             if raw is None:
                 shutil.copy(p, bak)
             else:
-                bak.write_text(raw)
+                _write_private(bak, raw)
         except Exception:
             pass
         return default_profiles(), "could not parse profiles.json (%s); copy kept at %s" % (e, bak)

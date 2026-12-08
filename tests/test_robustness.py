@@ -244,6 +244,26 @@ check("backup holds the validated original, not a newer save",
       bak.exists() and json.loads(bak.read_text()) == mixed, bak.read_text()[:120] if bak.exists() else "no .bak")
 cfg.write_text(json.dumps(mixed))
 
+# backup copies are private (profiles.json can hold cmd: references)
+if os.name != "nt":
+    old_mask = os.umask(0o022)
+    try:
+        for b in (bak, cfg.with_suffix(".json.broken")):
+            if b.exists():
+                b.unlink()
+        cfg.write_text(json.dumps(mixed))
+        h.load_profiles()
+        check(".bak is mode 0600", (os.stat(bak).st_mode & 0o777) == 0o600, oct(os.stat(bak).st_mode & 0o777))
+        cfg.write_text("{not json")
+        h.load_profiles()
+        brk = cfg.with_suffix(".json.broken")
+        check(".broken is mode 0600", brk.exists() and (os.stat(brk).st_mode & 0o777) == 0o600,
+              oct(os.stat(brk).st_mode & 0o777) if brk.exists() else "missing")
+        check(".broken holds the text that was read", brk.read_text() == "{not json")
+    finally:
+        os.umask(old_mask)
+    cfg.write_text(json.dumps(mixed))
+
 # `ribbit run` prints the load note too, like the TUI and `list`
 bak.unlink()
 cfg.write_text(json.dumps(mixed))
