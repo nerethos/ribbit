@@ -86,6 +86,8 @@ Notes:
 - Foundry with no key uses the Azure default credential chain (`az login`).
 - Pin your Foundry deployment names. Unpinned model aliases can resolve to a
   model your account does not have.
+- A `file:` key that group or other users can read triggers a warning at launch
+  and a yellow flag in the list. Fix it with `chmod 600`.
 
 ## Keys are never stored
 
@@ -99,8 +101,10 @@ that child process:
 | `file:<path>` | read a file (keep it `chmod 600`) |
 | `prompt` | ask on the terminal at launch |
 
-Pasting a raw key into the form is rejected, masked on screen and not echoed
-back. `cmd:` references run whatever is in your own `profiles.json`, so keep
+Pasting a raw key into a key field is rejected, masked on screen and not echoed
+back. The command, args and URL fields are also checked for key-like text and
+URL credentials, but that is a best-effort filter, so don't put secrets in
+free-text fields. `cmd:` references run whatever is in your own `profiles.json`, so keep
 that file private (ribbit writes it `0600`).
 
 ## Where things live
@@ -112,7 +116,12 @@ that file private (ribbit writes it `0600`).
 | per-profile Claude config | `~/.claude-<name>` by default | same |
 
 Set `RIBBIT_DEBUG=1` before launching a profile to also save the raw statusline
-payload next to its usage snapshot. Useful if a bar or reset time looks wrong.
+payload next to its usage snapshot (mode `0600`). Useful if a bar or reset time
+looks wrong.
+
+If the hook cannot save a snapshot it still exits 0, but adds
+`ribbit: usage not saved (<error type>)` to the status line and appends the error
+to `hook-errors.log` in the state folder when that is writable.
 
 ## Limitations
 
@@ -129,9 +138,11 @@ payload next to its usage snapshot. Useful if a bar or reset time looks wrong.
 ## Tests
 
 ```bash
-python3 tests/test_logic.py   # env building, key references, hook install, launching
-python3 tests/test_tui.py     # drives the curses UI through a pseudo-terminal (Unix)
+(for t in tests/test_*.py; do python3 "$t" || exit 1; done)
 ```
+
+`tests/test_tui.py` drives the curses UI through a pseudo-terminal, so it needs Unix.
+GitHub Actions runs the same loop on Python 3.8, 3.10, 3.12 and 3.13.
 
 ## Licence
 

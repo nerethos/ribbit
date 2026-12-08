@@ -28,6 +28,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,12 @@ import textwrap
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import unquote
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 try:
     import curses
@@ -108,24 +115,85 @@ def default_profiles():
     ]
 
 
+def valid_profile(p):
+    """Minimal shape check so the rest of the program can index name/type safely."""
+    return (isinstance(p, dict) and isinstance(p.get("name"), str) and NAME_RE.match(p["name"])
+            and isinstance(p.get("type"), str) and p["type"] in TYPES)
+
+
+def _write_fd(fd, text):
+    """Write text to an open descriptor and close it."""
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+class _UnsafeToSave(OSError):
+    """Raised by load_profiles(strict=True) when saving would lose profiles."""
+
+
 def load_profiles(strict=False):
-    """Return (profiles, note). With strict=True an unreadable or invalid file raises
-    OSError instead of falling back to the defaults, so a save never replaces it."""
+    """Return (profiles, note).
+
+    With strict=True (used before a save) an unreadable or invalid file, or skipped entries
+    that could not be backed up, raise OSError instead, so a save never loses profiles.
+    """
     p = config_path()
     if not p.exists():
         return default_profiles(), ""
+    raw = None
     try:
-        data = json.loads(p.read_text())
+        raw = p.read_text()
+        data = json.loads(raw)
         profs = data.get("profiles", [])
         if not isinstance(profs, list):
             raise ValueError("profiles is not a list")
-        return profs, ""
+        good, seen = [], set()
+        for item in profs:
+            if valid_profile(item) and item["name"] not in seen:
+                seen.add(item["name"])
+                good.append(item)
+        skipped = len(profs) - len(good)
+        if not skipped:
+            return good, ""
+        bak = p.with_suffix(".json.bak")
+        kept = "; original kept at %s" % bak
+        part = None
+        try:
+            if not bak.exists():
+                # Write the text that was validated above (not the file, which another instance
+                # may have replaced since) to a private temp file, then publish it with a hard
+                # link, which never replaces an existing .bak. A failed write, or another
+                # instance loading at the same moment, can then never leave a partial .bak.
+                fd, part = tempfile.mkstemp(dir=str(p.parent), prefix=".profiles.bak.", suffix=".tmp")
+                _write_fd(fd, raw)
+                try:
+                    os.link(part, bak)
+                except FileExistsError:
+                    pass   # another instance published its backup first
+        except Exception as e:
+            if strict:
+                raise _UnsafeToSave("profiles.json has %d invalid or duplicate profile(s) and they "
+                                    "could not be backed up (%s); not saving over it" % (skipped, e))
+            kept = ("; WARNING: could not back up the original (%s), so the skipped entries "
+                    "are lost on the next save" % e)
+        finally:
+            if part:
+                try:
+                    os.unlink(part)
+                except Exception:
+                    pass
+        return good, "skipped %d invalid or duplicate profile(s) in profiles.json%s" % (skipped, kept)
+    except _UnsafeToSave:
+        raise
     except Exception as e:
         if strict:
             raise OSError("profiles.json could not be read (%s); not saving over it" % e)
         bak = p.with_suffix(".json.broken")
         try:
-            shutil.copy(p, bak)
+            if raw is None:
+                shutil.copy(p, bak)
+            else:
+                _write_private(bak, raw)
         except Exception:
             pass
         return default_profiles(), "could not parse profiles.json (%s); copy kept at %s" % (e, bak)
@@ -175,6 +243,47 @@ def save_profiles(profiles):
 
 # ---------------------------------------------------------------- secret references
 
+SPLIT_TOKENS_RE = re.compile(r"[\s=:,;'\"/?&@#]+")
+RAW_KEY_RE = re.compile(r"^sk-[A-Za-z0-9_-]{8,}$")
+LONG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_+=-]{40,}$")
+# Standard base64 also uses "/", which SPLIT_TOKENS_RE treats as a path separator.
+B64_SPLIT_RE = re.compile(r"[\s:,;'\"?&@#]+|=(?=[^=])")
+B64_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/]{40,}={0,2}$")
+
+
+def _looks_base64(tok):
+    """A 40+ char base64 token containing "/" or "+": mixed case, some digits, and no long
+    lowercase run (so a path made of CamelCase words, like Work/AnthropicApiKey2024..., passes)."""
+    if not B64_TOKEN_RE.match(tok) or tok.startswith("/") or not re.search(r"[+/]", tok):
+        return False
+    return (re.search(r"[a-z]", tok) is not None and re.search(r"[A-Z]", tok) is not None
+            and len(re.findall(r"\d", tok)) >= 2 and not re.search(r"[a-z]{7}", tok))
+
+
+def looks_secret(text):
+    """Heuristic for a pasted key inside a free-text field (cmd: refs, args, URLs).
+
+    Best effort only: flags sk-... style keys, long tokens that mix letters and digits,
+    and base64 keys that contain "/" or "+". Long words with no digits (a hyphenated secret name, say) are not flagged.
+    """
+    text = text or ""
+    # Percent-encoded text is checked decoded too: base64 padding "=" is often sent as "%3D".
+    for candidate in ((text, unquote(text)) if "%" in text else (text,)):
+        for tok in SPLIT_TOKENS_RE.split(candidate):
+            if RAW_KEY_RE.match(tok):
+                return True
+            if LONG_TOKEN_RE.match(tok) and re.search(r"\d", tok) and re.search(r"[A-Za-z]", tok):
+                return True
+        if any(_looks_base64(tok) for tok in B64_SPLIT_RE.split(candidate)):
+            return True
+    return False
+
+
+def url_has_userinfo(url):
+    """True for https://user:pass@host or https://token@host."""
+    return re.match(r"^https?://[^/?#]*@", url or "") is not None
+
+
 def check_ref(ref, required):
     """Return an error string, or None if ref is acceptable."""
     ref = ref.strip()
@@ -189,9 +298,32 @@ def check_ref(ref, required):
                 return "nothing after " + prefix
             if prefix == "env:" and not ENV_NAME_RE.match(rest):
                 return "env: takes a variable NAME (e.g. env:ANTHROPIC_API_KEY), not the key itself"
+            if prefix == "cmd:" and looks_secret(rest):
+                return ("the command contains what looks like a key. Keep the key in a password "
+                        "manager or an environment variable and reference that instead")
             return None
     return ("not stored: use env:NAME, cmd:<command>, file:<path> or prompt "
             "(raw keys are never written to the config)")
+
+
+def key_file_loose(path):
+    """Octal mode string if a key file is accessible by group or others (POSIX), else ''."""
+    if os.name == "nt":
+        return ""
+    try:
+        mode = stat.S_IMODE(os.stat(str(path)).st_mode)
+    except OSError:
+        return ""
+    return "%o" % mode if mode & 0o077 else ""
+
+
+def redact_first_line(text):
+    """First non-empty line of a command's stderr with long token-like words hidden."""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line:
+            return re.sub(r"\S{24,}", "<redacted>", line)[:120]
+    return ""
 
 
 def resolve_secret(ref, who):
@@ -208,10 +340,16 @@ def resolve_secret(ref, who):
             raise ProfileError("environment variable %s is not set in the shell that started the hub" % rest)
         return val
     if kind == "file":
+        path = Path(expand(rest))
         try:
-            return Path(expand(rest)).read_text().strip()
+            val = path.read_text().strip()
         except OSError as e:
             raise ProfileError("cannot read key file: %s" % e)
+        loose = key_file_loose(path)
+        if loose:
+            print("  ribbit: warning: %s is accessible by other users (mode %s); run: chmod 600 %s"
+                  % (path, loose, shlex.quote(str(path))), file=sys.stderr)
+        return val
     if kind == "cmd":
         try:
             argv = shlex.split(rest, posix=(os.name != "nt"))
@@ -219,7 +357,8 @@ def resolve_secret(ref, who):
         except (OSError, subprocess.TimeoutExpired, ValueError) as e:
             raise ProfileError("key command failed: %s" % e)
         if r.returncode != 0:
-            raise ProfileError("key command exited %d: %s" % (r.returncode, r.stderr.strip()[:120]))
+            why = redact_first_line(r.stderr)
+            raise ProfileError("key command exited %d%s" % (r.returncode, ": " + why if why else ""))
         out = r.stdout.strip()
         if not out:
             raise ProfileError("key command printed nothing")
@@ -239,8 +378,12 @@ def key_status(ref):
         ok = bool(os.environ.get(rest))
         return ref + ("  set" if ok else "  NOT SET in this shell"), ("green" if ok else "red")
     if kind == "file":
-        ok = Path(expand(rest)).is_file()
-        return ref + ("  found" if ok else "  MISSING"), ("green" if ok else "red")
+        path = Path(expand(rest))
+        if not path.is_file():
+            return ref + "  MISSING", "red"
+        if key_file_loose(path):
+            return ref + "  found, but readable by others (chmod 600)", "yellow"
+        return ref + "  found", "green"
     return ref + "  (runs at launch)", "dim"
 
 
@@ -312,13 +455,18 @@ def launch(p, extra=()):
     secret = resolve_secret(p.get("key"), p["name"])
     if t != "openai":
         d = expand(p.get("config_dir") or "~/.claude-" + p["name"])
-        os.makedirs(d, mode=0o700, exist_ok=True)
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        except OSError as e:
+            raise ProfileError("cannot use config dir %s: %s" % (d, e.strerror or e))
     env = build_env(p, secret)
     # A no-op handler (not SIG_IGN, which children would inherit) so Ctrl-C reaches the
     # child tool without Python killing it.
     old = signal.signal(signal.SIGINT, lambda *a: None)
     try:
         return subprocess.call([exe] + argv[1:], env=env)
+    except OSError as e:
+        raise ProfileError("could not start '%s': %s" % (argv[0], e.strerror or e))
     finally:
         signal.signal(signal.SIGINT, old)
 
@@ -363,6 +511,57 @@ def fmt_dur(s):
     return "%dm" % m
 
 
+HOOK_LOG_KEEP = 8000
+
+
+def _write_private(path, text):
+    """Write text to path with mode 0600, tightening an existing looser file first."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            fd = None
+            f.write(text)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+HOOK_LOG_LINE_MAX = 500
+
+
+def log_hook_error(err):
+    """Append one line to a small capped log next to the usage folder, if that is writable.
+
+    All profiles share the log, so the append and the trim run under an exclusive lock
+    (fcntl, so Unix only; elsewhere they are unlocked). The cap is in bytes, applied after
+    the append, and trimming keeps whole lines.
+    """
+    try:
+        p = state_dir().parent / "hook-errors.log"
+        p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        line = "%s %s: %s" % (datetime.now().isoformat(timespec="seconds"), type(err).__name__, err)
+        line = line.replace("\n", " ")[:HOOK_LOG_LINE_MAX] + "\n"
+        fd = os.open(str(p), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "r+b") as f:
+            if hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), 0o600)
+            if fcntl:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)   # released when the file is closed
+            f.write(line.encode("utf-8", "replace"))
+            f.flush()
+            if os.fstat(f.fileno()).st_size > HOOK_LOG_KEEP:
+                f.seek(0)
+                data = f.read()[-HOOK_LOG_KEEP:]
+                data = data.split(b"\n", 1)[-1]           # drop the partial first line
+                f.seek(0)
+                f.truncate()
+                f.write(data)
+    except Exception:
+        pass
+
+
 def cmd_hook():
     try:
         raw = sys.stdin.read()
@@ -371,17 +570,23 @@ def cmd_hook():
         data = {}
     acct = safe_name(os.environ.get("CLAUDE_ACCOUNT") or "default")
     rl = data.get("rate_limits") if isinstance(data, dict) else None
+    notes = []
     try:
         d = state_dir()
-        d.mkdir(parents=True, exist_ok=True)
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, tmp = tempfile.mkstemp(dir=str(d), prefix="." + acct + ".", suffix=".tmp")
         with os.fdopen(fd, "w") as f:
             json.dump({"account": acct, "updated": time.time(), "rate_limits": rl}, f)
         os.replace(tmp, d / (acct + ".json"))
         if os.environ.get("RIBBIT_DEBUG"):
-            (d / (acct + ".raw.txt")).write_text(raw)
-    except Exception:
-        pass  # never break the statusline
+            try:
+                _write_private(d / (acct + ".raw.txt"), raw)
+            except Exception as e:
+                log_hook_error(e)
+                notes.append("ribbit: debug payload not saved (%s)" % type(e).__name__)
+    except Exception as e:  # the hook must never fail, but it should not fail silently either
+        log_hook_error(e)
+        notes.append("ribbit: usage not saved (%s)" % type(e).__name__)
     parts = [acct]
     if isinstance(rl, dict):
         for key, w in rl.items():
@@ -389,7 +594,7 @@ def cmd_hook():
                 parts.append("%s %d%%" % (label(key), int(w["used_percentage"])))
     else:
         parts.append("no subscription limits")
-    print(" | ".join(parts))
+    print(" | ".join(parts + notes))
     return 0
 
 
@@ -428,12 +633,15 @@ def install_hook(p):
             data = json.loads(sp.read_text())
         except Exception:
             return "settings.json is not valid JSON, left untouched"
+        if not isinstance(data, dict):
+            return "settings.json is not a JSON object, left untouched"
     want = {"type": "command", "command": hook_command()}
     cur = data.get("statusLine")
     if cur == want:
         return "usage hook already installed"
-    if cur:
-        return "settings.json already has a statusLine (%s); not overwriting" % cur.get("command", "?")
+    if "statusLine" in data:   # any existing value, including null [] "" 0 false and {}
+        shown = cur.get("command", "?") if isinstance(cur, dict) else str(cur)
+        return "settings.json already has a statusLine (%s); not overwriting" % str(shown)[:60]
     sp.parent.mkdir(parents=True, exist_ok=True)
     if sp.exists():
         bak = sp.with_name("settings.json.hub-backup")
@@ -715,6 +923,8 @@ def fields_for(ptype, taken, editing):
     def v_url(v, vals):
         if v and not re.match(r"^https?://\S+$", v):
             return "must start with http:// or https://"
+        if v and (url_has_userinfo(v) or looks_secret(v)):
+            return "the URL must not contain credentials or keys"
 
     def v_resource(v, vals):
         if v and not re.match(r"^[A-Za-z0-9-]+$", v):
@@ -734,6 +944,12 @@ def fields_for(ptype, taken, editing):
     def v_cmd(v, vals):
         if not v:
             return "required"
+        if looks_secret(v):
+            return "the command looks like it contains a key; use the key reference field"
+
+    def v_args(v, vals):
+        if looks_secret(v):
+            return "the args look like they contain a key; use the key reference field instead"
 
     def v_env(v, vals):
         try:
@@ -784,7 +1000,8 @@ def fields_for(ptype, taken, editing):
                   "help": "Sets OPENAI_BASE_URL, e.g. for Azure OpenAI or a gateway."})
         F.append({"key": "command", "prompt": "command", "validate": v_cmd,
                   "help": "The tool to run with OPENAI_API_KEY set, e.g. codex or aider."})
-        F.append({"key": "args", "prompt": "args (optional)", "help": "Arguments always passed to the command."})
+        F.append({"key": "args", "prompt": "args (optional)", "validate": v_args,
+                  "help": "Arguments always passed to the command."})
     F.append({"key": "extra_env", "prompt": "extra env (optional)", "validate": v_env,
               "help": "Non-secret KEY=VALUE pairs, space separated."})
     return F
@@ -866,7 +1083,7 @@ def do_launch(stdscr, st):
         code = launch(p)
         if code:
             say(st, "%s exited with status %s" % (p["name"], code), "yellow")
-    except ProfileError as e:
+    except (ProfileError, OSError) as e:
         err = str(e)
     except KeyboardInterrupt:
         pass
@@ -960,20 +1177,24 @@ def cli_run(argv):
     name, rest = argv[0], argv[1:]
     if rest[:1] == ["--"]:
         rest = rest[1:]
-    profiles, _ = load_profiles()
+    profiles, note = load_profiles()
+    if note:
+        print(note, file=sys.stderr)
     prof = next((p for p in profiles if p["name"] == name), None)
     if not prof:
         print("no profile named %s" % name, file=sys.stderr)
         return 2
     try:
         return launch(prof, rest)
-    except ProfileError as e:
+    except (ProfileError, OSError) as e:
         print("x %s" % e, file=sys.stderr)
         return 1
 
 
 def cli_list():
-    profiles, _ = load_profiles()
+    profiles, note = load_profiles()
+    if note:
+        print(note, file=sys.stderr)
     now = time.time()
     for i, p in enumerate(profiles, 1):
         bits = []

@@ -125,6 +125,54 @@ except OSError:
 check("a delete also refuses to save over an invalid file", ok)
 cfg.write_text(good)
 
+# ---------------------------------------------------------------- malformed entries on reload
+# valid JSON holding entries the change helpers cannot index (review on #13): no KeyError
+bakp = cfg.with_suffix(".json.bak")
+for junk in ([{}], [{"name": 5}], ["x"], [None]):
+    if bakp.exists():
+        bakp.unlink()
+    cfg.write_text(json.dumps({"profiles": [sub("base")] + junk}))
+    try:
+        h.update_profiles(lambda ps: h.add_profile(ps, sub("new")))
+        h.update_profiles(lambda ps: h.replace_profile(ps, sub("new", "N")))
+        h.update_profiles(lambda ps: h.remove_profile(ps, "new"))
+        err = None
+    except Exception as e:
+        err = repr(e)
+    check("update_profiles skips malformed %r without crashing" % (junk,), err is None, err)
+    check("malformed %r: valid profiles kept" % (junk,), names() == ["base"], names())
+    check("malformed %r: original backed up first" % (junk,),
+          bakp.exists() and json.loads(bakp.read_text())["profiles"][1:] == junk)
+
+# if the skipped entries cannot be backed up, a save refuses rather than drop them
+if bakp.exists():
+    bakp.unlink()
+bad = json.dumps({"profiles": [sub("base"), {}]})
+cfg.write_text(bad)
+orig_write = h._write_fd
+
+
+def failing_write(fd, text):
+    os.close(fd)
+    raise OSError("disk full")
+
+
+h._write_fd = failing_write
+try:
+    h.update_profiles(lambda ps: h.add_profile(ps, sub("new")))
+    ok, msg = False, ""
+except OSError as e:
+    ok, msg = True, str(e)
+finally:
+    h._write_fd = orig_write
+check("save refuses when skipped entries cannot be backed up", ok and "not saving" in msg, msg)
+check("that file is left as it was", cfg.read_text() == bad)
+profs, note = h.load_profiles()
+check("a plain (non-strict) load still works on it", [q["name"] for q in profs] == ["base"], note)
+cfg.write_text(good)
+if bakp.exists():
+    bakp.unlink()
+
 # ---------------------------------------------------------------- #5 two instances (real TUI)
 env = dict(os.environ, TERM="xterm-256color", LANG="C.UTF-8", LC_ALL="C.UTF-8")
 cfg.unlink()
