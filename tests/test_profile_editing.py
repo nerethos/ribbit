@@ -192,6 +192,7 @@ if os.name != "nt" and stamped():
 # loading the same problem file again reuses the matching backup instead of adding more
 cfg.write_text(cur)
 _, note = h.load_profiles()
+time.sleep(1.1)                     # a later second must still find the matching backup
 h.load_profiles()
 check("an identical file reuses its backup", len(stamped()) == 1 and stamped()[0] in note, (stamped(), note))
 cfg.write_text(good)

@@ -83,8 +83,16 @@ mixed = {"profiles": [
 ]}
 cfg.write_text(json.dumps(mixed))
 bak = cfg.with_suffix(".json.bak")
-if bak.exists():
-    bak.unlink()
+
+
+def clear_baks():
+    """Remove .bak and any timestamped .bak-<time> copies, so a step starts with none."""
+    for b in [bak] + list(cfg.parent.glob(cfg.name + ".bak-*")):
+        if b.exists():
+            b.unlink()
+
+
+clear_baks()
 profs, note = h.load_profiles()
 check("load: keeps only valid entries", [p["name"] for p in profs] == ["good", "second"], profs)
 check("load: reports skipped count", "skipped 6" in note, note)
@@ -97,7 +105,7 @@ h.load_profiles()
 check("load: existing backup not overwritten", bak.read_text() == "keep me")
 
 # a clean file gives no note and no backup
-bak.unlink()
+clear_baks()
 cfg.write_text(json.dumps({"profiles": [good]}))
 profs, note = h.load_profiles()
 check("load: clean file has no note", note == "", note)
@@ -114,7 +122,7 @@ except Exception as e:
 check("build_screen works on loaded profiles", ok)
 
 # CLI list works on the same file
-bak.unlink()
+clear_baks()
 r = subprocess.run([sys.executable, SCRIPT, "list"], capture_output=True, text=True, env=os.environ)
 check("cli list: exit 0 on a mixed file", r.returncode == 0, r.stderr[-300:])
 check("cli list: lists valid names", "good" in r.stdout and "second" in r.stdout, r.stdout)
@@ -166,8 +174,7 @@ check("install_hook: idempotent", "already installed" in h.install_hook(prof))
 
 # ---- review follow-ups
 # a `type` that is not a string (and not hashable) skips only that entry
-if bak.exists():
-    bak.unlink()
+clear_baks()
 cfg.write_text(json.dumps({"profiles": [good, {"name": "l", "type": ["subscription"]},
                                          {"name": "d", "type": {}}, {"name": "n", "type": None}]}))
 profs, note = h.load_profiles()
@@ -176,8 +183,7 @@ check("load: non-string types skip only those entries", [q["name"] for q in prof
 check("load: reports the 3 skipped", "skipped 3" in note, note)
 
 # a failed backup must not leave a partial .bak behind, and must be reported
-if bak.exists():
-    bak.unlink()
+clear_baks()
 cfg.write_text(json.dumps(mixed))
 orig_write = h._write_fd
 
@@ -207,7 +213,7 @@ check("retry reports the backup location", "original kept at" in note, note)
 check("backup success: temp file cleaned up", temp_files() == [], temp_files())
 
 # another instance publishes its backup while this one is still writing: neither is replaced
-bak.unlink()
+clear_baks()
 
 
 def racing_write(fd, text):
@@ -227,7 +233,7 @@ check("concurrent load: temp file cleaned up", temp_files() == [], temp_files())
 
 # another instance saves profiles.json between this load's read and its backup:
 # the backup must hold the text that was validated, with the skipped entries
-bak.unlink()
+clear_baks()
 
 
 def save_then_write(fd, text):
@@ -265,7 +271,7 @@ if os.name != "nt":
     cfg.write_text(json.dumps(mixed))
 
 # `ribbit run` prints the load note too, like the TUI and `list`
-bak.unlink()
+clear_baks()
 cfg.write_text(json.dumps(mixed))
 r = subprocess.run([sys.executable, SCRIPT, "run", "nosuch"], capture_output=True, text=True, env=os.environ)
 check("cli run: mentions skipped on stderr", "skipped 6" in r.stderr, r.stderr)

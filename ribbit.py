@@ -21,6 +21,7 @@ API keys are never stored. A key field holds a reference that is resolved at lau
 Stdlib only, Python 3.8+. Windows needs: pip install windows-curses
 """
 import getpass
+import glob
 import json
 import locale
 import os
@@ -137,8 +138,16 @@ def _backup_text(p, raw):
     replaces an existing file, so a failed write or a concurrent load cannot leave a
     partial backup behind.
     """
+    bak = p.with_suffix(".json.bak")
+    # Reuse any existing backup that already holds this exact text, whenever it was made.
+    for old in [bak] + sorted(p.parent.glob(glob.escape(p.name) + ".bak-*")):
+        try:
+            if old.read_text() == raw:
+                return old
+        except OSError:
+            pass
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    candidates = [p.with_suffix(".json.bak")] + [
+    candidates = [bak] + [
         p.with_name("%s.bak-%s%s" % (p.name, stamp, "" if i == 0 else "-%d" % i)) for i in range(20)]
     part = None
     try:
