@@ -144,13 +144,25 @@ def save_profiles(profiles):
 SPLIT_TOKENS_RE = re.compile(r"[\s=:,;'\"/?&@#]+")
 RAW_KEY_RE = re.compile(r"^sk-[A-Za-z0-9_-]{8,}$")
 LONG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_+=-]{40,}$")
+# Standard base64 also uses "/", which SPLIT_TOKENS_RE treats as a path separator.
+B64_SPLIT_RE = re.compile(r"[\s:,;'\"?&@#]+|=(?=[^=])")
+B64_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/]{40,}={0,2}$")
+
+
+def _looks_base64(tok):
+    """A 40+ char base64 token containing "/" or "+": mixed case, some digits, and no long
+    lowercase run (so a path made of CamelCase words, like Work/AnthropicApiKey2024..., passes)."""
+    if not B64_TOKEN_RE.match(tok) or tok.startswith("/") or not re.search(r"[+/]", tok):
+        return False
+    return (re.search(r"[a-z]", tok) is not None and re.search(r"[A-Z]", tok) is not None
+            and len(re.findall(r"\d", tok)) >= 2 and not re.search(r"[a-z]{7}", tok))
 
 
 def looks_secret(text):
     """Heuristic for a pasted key inside a free-text field (cmd: refs, args, URLs).
 
-    Best effort only: flags sk-... style keys and long tokens that mix letters and
-    digits. Long words with no digits (a hyphenated secret name, say) are not flagged.
+    Best effort only: flags sk-... style keys, long tokens that mix letters and digits,
+    and base64 keys that contain "/" or "+". Long words with no digits (a hyphenated secret name, say) are not flagged.
     """
     text = text or ""
     # Percent-encoded text is checked decoded too: base64 padding "=" is often sent as "%3D".
@@ -160,6 +172,8 @@ def looks_secret(text):
                 return True
             if LONG_TOKEN_RE.match(tok) and re.search(r"\d", tok) and re.search(r"[A-Za-z]", tok):
                 return True
+        if any(_looks_base64(tok) for tok in B64_SPLIT_RE.split(candidate)):
+            return True
     return False
 
 

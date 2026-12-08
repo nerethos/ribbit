@@ -32,6 +32,17 @@ for text in ("pass show anthropic/api",
              ""):
     check("looks_secret allows: " + (text[:34] or "(empty)"), not h.looks_secret(text))
 
+# base64 keys contain "/" and "+", which split ordinary paths; check them whole (review on #11)
+B64 = "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg="
+for text in (B64, "echo " + B64, "--api-key=" + B64, "x?api_key=" + B64 + "#frag",
+             "x?api_key=n4bQgYhMfWWaL%2BqgxVrQFaO%2FTxsrC4Is0V1sFbDwCgg%3D"):
+    check("looks_secret flags base64 with / or +: " + text[:34], h.looks_secret(text))
+for text in ("pass show Work/AnthropicApiKey2024ForWorkAccountProd",
+             "op read op://Private/AnthropicKey2024ForWorkAccount/credential",
+             "cat /home/user/secrets/Anthropic2024/WorkAccountKeyFile"):
+    check("looks_secret allows a long path: " + text[:34], not h.looks_secret(text))
+check("check_ref rejects a base64 key inside cmd:", h.check_ref("cmd:echo " + B64, True) is not None)
+
 check("url_has_userinfo", h.url_has_userinfo("https://user:pass@host.example/v1"))
 check("url_has_userinfo (user only)", h.url_has_userinfo("https://token@host.example"))
 check("url without userinfo", not h.url_has_userinfo("https://host.example/path?x=a@b"))
