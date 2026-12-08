@@ -80,9 +80,30 @@ os.environ["XDG_STATE_HOME"] = root + "/capstate"
 for i in range(400):
     h.log_hook_error(RuntimeError("x" * 200 + str(i)))
 size = os.path.getsize(lp)
-check("log is capped", size <= h.HOOK_LOG_KEEP + 400, size)
+check("log is capped in bytes", size <= h.HOOK_LOG_KEEP, size)
 check("log keeps the newest entries", open(lp).read().rstrip().endswith("399"))
 check("log starts on a whole line", open(lp).read().splitlines()[0].count("RuntimeError") == 1)
+
+# multi-byte text and an oversized entry still respect the byte cap
+for i in range(100):
+    h.log_hook_error(RuntimeError("\u00e9" * 300 + str(i)))
+h.log_hook_error(RuntimeError("y" * 50000))
+size = os.path.getsize(lp)
+check("log cap holds for multi-byte text and huge entries", size <= h.HOOK_LOG_KEEP, size)
+last = open(lp, encoding="utf-8").read().splitlines()[-1]
+check("an oversized entry is truncated to one short line", len(last) <= h.HOOK_LOG_LINE_MAX, len(last))
+
+# concurrent hooks sharing the log do not lose each other's entries
+if POSIX:
+    lp2 = root + "/concstate/ribbit/hook-errors.log"
+    code = ("import os, sys; sys.path.insert(0, %r); import ribbit as h\n"
+            "for i in range(20): h.log_hook_error(RuntimeError('p%%s-%%d' %% (os.getpid(), i)))\n" % REPO)
+    cenv = dict(os.environ, XDG_STATE_HOME=root + "/concstate")
+    procs = [subprocess.Popen([sys.executable, "-c", code], env=cenv) for _ in range(6)]
+    for pr in procs:
+        pr.wait()
+    n = len(open(lp2).read().splitlines())
+    check("concurrent writers keep every entry (6 x 20 lines)", n == 120, n)
 os.environ["XDG_STATE_HOME"] = root + "/state"
 
 # ---------------------------------------------------------------- #8 permissions

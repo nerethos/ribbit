@@ -38,6 +38,11 @@ from datetime import datetime
 from pathlib import Path
 
 try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
+try:
     import curses
 except ImportError:  # Windows without windows-curses
     curses = None
@@ -377,18 +382,36 @@ def _write_private(path, text):
             os.close(fd)
 
 
+HOOK_LOG_LINE_MAX = 500
+
+
 def log_hook_error(err):
-    """Append one line to a small capped log next to the usage folder, if that is writable."""
+    """Append one line to a small capped log next to the usage folder, if that is writable.
+
+    All profiles share the log, so the append and the trim run under an exclusive lock
+    (fcntl, so Unix only; elsewhere they are unlocked). The cap is in bytes, applied after
+    the append, and trimming keeps whole lines.
+    """
     try:
         p = state_dir().parent / "hook-errors.log"
         p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        old = ""
-        if p.exists():
-            old = p.read_text()
-            if len(old) > HOOK_LOG_KEEP:
-                old = old[-HOOK_LOG_KEEP:].split("\n", 1)[-1]
-        line = "%s %s: %s\n" % (datetime.now().isoformat(timespec="seconds"), type(err).__name__, err)
-        _write_private(p, old + line)
+        line = "%s %s: %s" % (datetime.now().isoformat(timespec="seconds"), type(err).__name__, err)
+        line = line.replace("\n", " ")[:HOOK_LOG_LINE_MAX] + "\n"
+        fd = os.open(str(p), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "r+b") as f:
+            if hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), 0o600)
+            if fcntl:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)   # released when the file is closed
+            f.write(line.encode("utf-8", "replace"))
+            f.flush()
+            if os.fstat(f.fileno()).st_size > HOOK_LOG_KEEP:
+                f.seek(0)
+                data = f.read()[-HOOK_LOG_KEEP:]
+                data = data.split(b"\n", 1)[-1]           # drop the partial first line
+                f.seek(0)
+                f.truncate()
+                f.write(data)
     except Exception:
         pass
 
